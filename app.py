@@ -2,49 +2,34 @@ import re
 import threading
 from pathlib import Path
 
-import pandas as pd
 import cv2
+import pandas as pd
 import streamlit as st
 from av import VideoFrame
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 
 from database import (
-    init_db,
-    get_counts,
-    get_detections,
-    search_records,
-    register_record,
-    get_registered_records
+    init_db, get_counts, get_detections, search_records,
+    register_record, get_registered_records,
+    get_latest_face_detection, get_person_history
 )
 from face_manager import train_faces
 from detector import SurveillanceProcessor
 
-
 BASE_DIR = Path(__file__).resolve().parent
 PROCESSOR_LOCK = threading.Lock()
 
-st.set_page_config(
-    page_title="AI Intelligent Surveillance",
-    page_icon="📹",
-    layout="wide"
-)
-
+st.set_page_config(page_title="AI Intelligent Surveillance", page_icon="📹", layout="wide")
 init_db()
 
 st.title("AI-Based Intelligent Surveillance System")
-st.markdown(
-    "**Face Recognition | Vehicle Detection | Number Plate Recognition**\n\n"
-    "Live Registration | Previous Record Verification | Detection History"
-)
+st.markdown("**Face Recognition | Vehicle Detection | Number Plate Recognition**")
+st.caption("One live camera feed performs face and vehicle detection together.")
 
 
 @st.cache_resource
 def get_processor():
-    return SurveillanceProcessor(
-        confidence=0.30,
-        face_threshold=75,
-        cooldown_seconds=8
-    )
+    return SurveillanceProcessor(confidence=0.35, face_threshold=65, cooldown_seconds=8)
 
 
 class VideoProcessor(VideoProcessorBase):
@@ -54,26 +39,15 @@ class VideoProcessor(VideoProcessorBase):
 
     def recv(self, video_frame):
         frame = video_frame.to_ndarray(format="bgr24")
-
-        # Limit AI input size to reduce CPU usage, then restore display size.
-        original_height, original_width = frame.shape[:2]
-        max_width = 480
-        if original_width > max_width:
-            scale = max_width / original_width
-            frame = cv2.resize(
-                frame,
-                (max_width, max(1, int(original_height * scale)))
-            )
-
+        original_h, original_w = frame.shape[:2]
+        max_width = 640
+        if original_w > max_width:
+            scale = max_width / original_w
+            frame = cv2.resize(frame, (max_width, max(1, int(original_h * scale))))
         with self.lock:
             processed = self.processor.process(frame)
-
-        if processed.shape[1] != original_width or processed.shape[0] != original_height:
-            processed = cv2.resize(
-                processed,
-                (original_width, original_height)
-            )
-
+        if processed.shape[1] != original_w or processed.shape[0] != original_h:
+            processed = cv2.resize(processed, (original_w, original_h))
         return VideoFrame.from_ndarray(processed, format="bgr24")
 
 
@@ -89,34 +63,75 @@ def show_detection_statistics():
 
 
 @st.fragment(run_every="2s")
+def show_latest_person_history():
+    """Show the history for the most recently recognised (non-Unknown) face."""
+    st.subheader("Previous History of Recognised Person")
+    latest = get_latest_face_detection()
+
+    if not latest:
+        st.info("No recognised person has been recorded yet. Keep the camera running.")
+        return
+
+    person_name = latest.get("identity", "")
+    history = get_person_history(person_name, limit=100)
+
+    st.markdown(f"**Recognised Person:** {person_name}")
+    st.caption(
+        f"Most recent saved detection: {latest.get('detected_at', 'Not available')} "
+        f"| Status: {'Registered' if latest.get('registered') else 'Recognised, not registered'}"
+    )
+
+    if not history:
+        st.info("No previous history found for this person.")
+        return
+
+    st.metric("Total recorded detections", len(history))
+    history_df = pd.DataFrame(history)
+    visible_columns = [
+        column for column in
+        ["detected_at", "detection_type", "identity", "confidence",
+         "registered", "details", "image_path"]
+        if column in history_df.columns
+    ]
+    st.dataframe(history_df[visible_columns], use_container_width=True, hide_index=True)
+
+    image_rows = [row for row in history if row.get("image_path")]
+    if image_rows:
+        st.markdown("**Previously captured images**")
+        image_cols = st.columns(min(3, len(image_rows[:6])))
+        for index, row in enumerate(image_rows[:6]):
+            image_path = Path(row["image_path"])
+            if not image_path.is_absolute():
+                image_path = BASE_DIR / image_path
+            with image_cols[index % len(image_cols)]:
+                if image_path.exists():
+                    st.image(
+                        str(image_path),
+                        caption=row.get("detected_at", "Previous capture"),
+                        use_container_width=True
+                    )
+                else:
+                    st.caption(f"Image file not found: {row['image_path']}")
+
+
+@st.fragment(run_every="2s")
 def show_detection_history():
-    # Re-query SQLite on every fragment refresh so new events appear automatically.
     records = get_detections(1000)
     if records:
         df = pd.DataFrame(records)
         st.dataframe(df, use_container_width=True, hide_index=True)
         st.download_button(
-            "Download Detection History",
-            df.to_csv(index=False).encode("utf-8"),
-            "detection_history.csv",
-            "text/csv",
-            key="download_detection_history"
+            "Download Detection History", df.to_csv(index=False).encode("utf-8"),
+            "detection_history.csv", "text/csv", key="download_detection_history"
         )
-        st.caption(f"Showing latest {len(df)} detection record(s). Refreshes every 2 seconds.")
     else:
         st.info("No detection records available yet.")
 
 
 page = st.sidebar.radio(
     "Select Module",
-    [
-        "Live Dashboard",
-        "Detection History",
-        "Search Previous Records",
-        "Register Faces",
-        "Registered Records",
-        "About Project"
-    ]
+    ["Live Dashboard", "Detection History", "Search Previous Records",
+     "Register Faces", "Registered Records", "About Project"]
 )
 st.sidebar.title("Navigation")
 st.sidebar.caption("AI Intelligent Surveillance System")
@@ -124,20 +139,15 @@ st.sidebar.caption("AI Intelligent Surveillance System")
 
 if page == "Live Dashboard":
     st.header("Live Surveillance Dashboard")
-
-    st.subheader("Register New Records")
     tab_person, tab_vehicle = st.tabs(["Register Person", "Register Vehicle"])
 
     with tab_person:
         with st.form("person_registration"):
             person_name = st.text_input("Person Name")
-            face_image = st.file_uploader(
-                "Upload Face Photograph",
-                type=["jpg", "jpeg", "png"]
-            )
+            face_image = st.file_uploader("Upload one clear face photograph",
+                                          type=["jpg", "jpeg", "png"])
             person_details = st.text_input("Additional Details")
             submit_person = st.form_submit_button("Register New Person")
-
             if submit_person:
                 name = person_name.strip()
                 if not name or face_image is None:
@@ -145,156 +155,109 @@ if page == "Live Dashboard":
                 elif not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                     st.error("Use letters, numbers, underscore or hyphen only.")
                 else:
-                    person_folder = BASE_DIR / "known_faces" / name
-                    person_folder.mkdir(parents=True, exist_ok=True)
-                    image_name = Path(face_image.name).name
-                    image_path = person_folder / image_name
-                    image_path.write_bytes(face_image.getbuffer())
-
+                    folder = BASE_DIR / "known_faces" / name
+                    folder.mkdir(parents=True, exist_ok=True)
+                    target = folder / Path(face_image.name).name
+                    target.write_bytes(face_image.getbuffer())
                     success, message = register_record("Face", name, person_details)
                     try:
-                        with st.spinner("Training face recognition model..."):
-                            _, names, image_count = train_faces()
+                        with st.spinner("Training face model..."):
+                            _, names, count, warnings = train_faces()
                         get_processor.clear()
-                        st.success(f"Face training completed using {image_count} image(s).")
-                        st.write("Recognized labels:", list(names.values()))
+                        st.success(f"Training completed with {count} usable face image(s).")
+                        st.write("Model identities:", list(names.values()))
+                        if warnings:
+                            st.warning("\n".join(warnings[:15]))
                         st.success(message) if success else st.info(message)
                     except Exception as exc:
-                        st.error(f"Face image saved, but training failed: {exc}")
+                        st.error(f"Photo saved, but training failed: {exc}")
 
     with tab_vehicle:
         with st.form("vehicle_registration"):
             vehicle_number = st.text_input("Vehicle Registration Number")
-            vehicle_type = st.selectbox(
-                "Vehicle Type",
-                ["Car", "Motorcycle", "Bus", "Truck"]
-            )
+            vehicle_type = st.selectbox("Vehicle Type", ["Car", "Motorcycle", "Bus", "Truck"])
             vehicle_details = st.text_input("Additional Details")
             submit_vehicle = st.form_submit_button("Register New Vehicle")
-
             if submit_vehicle:
                 plate = re.sub(r"[^A-Z0-9]", "", vehicle_number.upper())
                 if not plate:
                     st.error("Enter a vehicle registration number.")
                 else:
                     success, message = register_record(
-                        "Vehicle",
-                        plate,
-                        f"{vehicle_type} - {vehicle_details}"
+                        "Vehicle", plate, f"{vehicle_type} - {vehicle_details}"
                     )
                     st.success(message) if success else st.warning(message)
 
-    st.divider()
     show_detection_statistics()
     st.divider()
-
     st.subheader("Live Camera Surveillance")
-    st.info(
-        "Allow camera access in your browser. For DroidCam, start the "
-        "Android application and Windows DroidCam Client."
-    )
-
+    st.info("Allow browser camera access. For DroidCam, start the Android app and Windows client.")
     try:
-        with st.spinner("Loading YOLO, EasyOCR and Face Recognition..."):
-            get_processor()
-        st.success("AI models loaded successfully!")
+        get_processor()
+        st.success("AI models loaded.")
     except Exception as exc:
         st.error(f"AI model loading failed: {exc}")
         st.stop()
 
-    # Keep the existing WebRTC camera key and browser-camera connection.
     webrtc_streamer(
         key="ai-surveillance-camera",
         video_processor_factory=VideoProcessor,
         media_stream_constraints={"video": True, "audio": False},
         async_processing=True
     )
+    st.caption("Face and vehicle detections are processed together. Events are logged with an 8-second cooldown.")
 
-    st.caption(
-        "Detection events are stored automatically. "
-        "An 8-second cooldown prevents excessive repeated entries."
-    )
-
+    st.divider()
+    show_latest_person_history()
 
 elif page == "Detection History":
     st.header("Detection History")
-    st.caption("New detections are loaded automatically every 2 seconds.")
+    st.caption("Refreshes automatically every 2 seconds.")
     show_detection_history()
-
 
 elif page == "Search Previous Records":
     st.header("Search Previous Records")
-    search = st.text_input("Enter Person Name or Vehicle Number")
-    if search:
-        records = search_records(search)
+    term = st.text_input("Enter Person Name or Vehicle Number")
+    if term:
+        records = search_records(term)
         if records:
-            st.success(f"{len(records)} previous detection event(s) found.")
-            st.dataframe(
-                pd.DataFrame(records),
-                use_container_width=True,
-                hide_index=True
-            )
+            st.dataframe(pd.DataFrame(records), use_container_width=True, hide_index=True)
         else:
-            st.warning("No previous detection history found.")
-
+            st.warning("No matching detection history found.")
 
 elif page == "Register Faces":
     st.header("Face Recognition Training")
-    st.write(
-        "Add photographs to known_faces/<person_name>/, for example "
-        "known_faces/Ravi/1.jpg and known_faces/Ravi/2.jpg."
-    )
+    st.write("Use separate folders: known_faces/PersonName/photo1.jpg, photo2.jpg, etc.")
     if st.button("Train / Update Face Model"):
         try:
             with st.spinner("Training face recognition..."):
-                _, names, image_count = train_faces()
+                _, names, count, warnings = train_faces()
             get_processor.clear()
-            st.success("Face model training completed!")
-            st.write("Total training images:", image_count)
-            st.write("Registered face labels:", list(names.values()))
+            st.success(f"Training completed using {count} usable images.")
+            st.write("Registered identities:", list(names.values()))
+            if warnings:
+                st.warning("\n".join(warnings[:20]))
         except Exception as exc:
             st.error(str(exc))
-
 
 elif page == "Registered Records":
     st.header("Registered People and Vehicles")
     records = get_registered_records()
     if records:
-        st.dataframe(
-            pd.DataFrame(records),
-            use_container_width=True,
-            hide_index=True
-        )
+        st.dataframe(pd.DataFrame(records), use_container_width=True, hide_index=True)
     else:
         st.info("No registered records available.")
 
-
 elif page == "About Project":
     st.header("AI-Based Intelligent Surveillance System")
-    st.markdown(
-        """
-### Technologies Used
-- Python
-- Streamlit
-- OpenCV
-- YOLOv8
-- EasyOCR
-- SQLite Database
-- WebRTC
+    st.markdown("""
+    **Technologies:** Python, Streamlit, OpenCV, LBPH, YOLOv8, EasyOCR, SQLite, WebRTC.
 
-### Main Features
-1. Real-time face detection.
-2. Face recognition.
-3. Vehicle detection.
-4. Number plate text recognition.
-5. New person registration.
-6. New vehicle registration.
-7. Previous record verification.
-8. Automatic detection history.
-9. Database management.
-10. Live surveillance dashboard.
+    **Features:** simultaneous face detection and recognition, vehicle detection,
+    number-plate text reading, person/vehicle registration, event snapshots,
+    searchable history, and CSV export.
 
-### Database
-All registered identities and detection events are stored in the SQLite database.
-"""
-    )
+    **Number-plate note:** For dependable plate localization, place a trained
+    YOLO number-plate model at `models/license_plate_detector.pt`. Without it,
+    OCR is attempted on the vehicle crop and may not read plates reliably.
+    """)
