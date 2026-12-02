@@ -11,7 +11,8 @@ from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 from database import (
     init_db, get_counts, get_detections, search_records,
     register_record, get_registered_records,
-    get_latest_face_detection, get_person_history
+    get_latest_face_detection, get_person_history,
+    create_user, authenticate_user, has_users
 )
 from face_manager import train_faces
 from detector import SurveillanceProcessor
@@ -21,6 +22,71 @@ PROCESSOR_LOCK = threading.Lock()
 
 st.set_page_config(page_title="AI Intelligent Surveillance", page_icon="📹", layout="wide")
 init_db()
+
+
+def show_authentication():
+    """Show first-run administrator setup or the login screen."""
+    st.markdown("""
+        <style>
+        .stApp { background: linear-gradient(135deg, #071426 0%, #102b4e 55%, #071426 100%); }
+        [data-testid="stHeader"] { background: transparent; }
+        </style>
+    """, unsafe_allow_html=True)
+
+    _, center, _ = st.columns([1, 2, 1])
+    with center:
+        st.markdown("<div style='text-align:center;font-size:48px'>🛡️</div>",
+                    unsafe_allow_html=True)
+        st.markdown("<h2 style='text-align:center;color:white'>AI SMART SURVEILLANCE</h2>",
+                    unsafe_allow_html=True)
+        st.markdown("<p style='text-align:center;color:#cbd5e1'>INTELLIGENT SECURITY MONITORING SYSTEM</p>",
+                    unsafe_allow_html=True)
+
+        if not has_users():
+            st.info("First-time setup: create the administrator account.")
+            with st.form("initial_admin_setup"):
+                username = st.text_input("Create admin username")
+                password = st.text_input("Create password", type="password")
+                confirm = st.text_input("Confirm password", type="password")
+                submitted = st.form_submit_button("Create Admin Account", use_container_width=True)
+            if submitted:
+                if password != confirm:
+                    st.error("The passwords do not match.")
+                else:
+                    ok, message = create_user(username, password, "Admin")
+                    if ok:
+                        st.success(message)
+                        st.rerun()
+                    else:
+                        st.error(message)
+        else:
+            st.subheader("Welcome Back")
+            st.caption("Sign in to access your surveillance dashboard.")
+            with st.form("surveillance_login"):
+                username = st.text_input("Username", placeholder="Enter your username")
+                password = st.text_input("Password", type="password",
+                                         placeholder="Enter your password")
+                submitted = st.form_submit_button("LOGIN", use_container_width=True)
+            if submitted:
+                user = authenticate_user(username, password)
+                if user:
+                    st.session_state["auth_user"] = user
+                    st.rerun()
+                else:
+                    st.error("Invalid username or password.")
+            st.caption("Secure access • Authorized users only")
+
+
+if "auth_user" not in st.session_state:
+    show_authentication()
+    st.stop()
+
+with st.sidebar:
+    st.success(f"Logged in: {st.session_state['auth_user']['username']}")
+    if st.button("Logout", use_container_width=True):
+        st.session_state.pop("auth_user", None)
+        st.rerun()
+
 
 st.title("AI-Based Intelligent Surveillance System")
 st.markdown("**Face Recognition | Vehicle Detection | Number Plate Recognition**")

@@ -1,6 +1,8 @@
 import sqlite3
 import csv
 import re
+import hashlib
+import secrets
 from pathlib import Path
 from datetime import datetime
 from contextlib import contextmanager
@@ -35,6 +37,16 @@ def normalize(record_type, identity):
 
 def init_db():
     with db_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'Admin',
+                created_at TEXT
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS registered_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -218,3 +230,57 @@ def get_person_history(person_name, limit=100):
             LIMIT ?
         """, (person_name, int(limit))).fetchall()
     return [dict(row) for row in rows]
+
+
+# ---------------- USER AUTHENTICATION ----------------
+
+def _hash_password(password, salt=None):
+    """Hash passwords with PBKDF2-HMAC-SHA256; never store plain text."""
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, 310_000
+    )
+    return salt.hex(), digest.hex()
+
+
+def create_user(username, password, role="Admin"):
+    username = (username or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", username):
+        return False, "Username must be 3–30 characters (letters, numbers, ., _ or -)."
+    if len(password or "") < 8:
+        return False, "Password must contain at least 8 characters."
+
+    salt, password_hash = _hash_password(password)
+    try:
+        with db_connection() as conn:
+            conn.execute(
+                """INSERT INTO users(username, password_hash, salt, role, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (username.casefold(), password_hash, salt, role,
+                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            )
+        return True, "Account created successfully. You can now log in."
+    except sqlite3.IntegrityError:
+        return False, "That username already exists."
+
+
+def authenticate_user(username, password):
+    username = (username or "").strip().casefold()
+    with db_connection() as conn:
+        row = conn.execute(
+            "SELECT username, password_hash, salt, role FROM users WHERE username=?",
+            (username,)
+        ).fetchone()
+
+    if not row:
+        return None
+
+    _, candidate_hash = _hash_password(password or "", bytes.fromhex(row["salt"]))
+    if secrets.compare_digest(candidate_hash, row["password_hash"]):
+        return {"username": row["username"], "role": row["role"]}
+    return None
+
+
+def has_users():
+    with db_connection() as conn:
+        return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0
