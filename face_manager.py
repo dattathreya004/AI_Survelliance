@@ -1,6 +1,20 @@
+"""Face training and conservative identity verification for AI Surveillance.
+
+Expected folder structure:
+    known_faces/
+        Dattathreya/photo1.jpg
+        Dattathreya/photo2.jpg
+        SaiSiddarth/photo1.jpg
+
+Uses OpenCV's LBPH recognizer. LBPH distances are similarity scores, not
+probabilities. Similar/uncertain matches should be manually verified.
+"""
+
+from pathlib import Path
+
 import cv2
 import numpy as np
-from pathlib import Path
+
 
 BASE_DIR = Path(__file__).resolve().parent
 FACES_DIR = BASE_DIR / "known_faces"
@@ -8,121 +22,116 @@ MODEL_DIR = BASE_DIR / "models"
 MODEL_PATH = MODEL_DIR / "face_lbph.yml"
 MAP_PATH = MODEL_DIR / "face_lbph.txt"
 
-CASCADE_PATH = str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml")
-FACE_SIZE = (200, 200)
+_PERSON_MODELS = None
+_CASCADE = None
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
 def face_detector():
-    cascade = cv2.CascadeClassifier(CASCADE_PATH)
-    if cascade.empty():
-        raise RuntimeError("Could not load Haar face cascade. Check OpenCV installation.")
-    return cascade
-
-
-def preprocess_face(gray_face):
-    """Use the same preprocessing for training and live recognition."""
-    if gray_face is None or gray_face.size == 0:
-        return None
-    if len(gray_face.shape) == 3:
-        gray_face = cv2.cvtColor(gray_face, cv2.COLOR_BGR2GRAY)
-    gray_face = cv2.resize(gray_face, FACE_SIZE, interpolation=cv2.INTER_CUBIC)
-    gray_face = cv2.equalizeHist(gray_face)
-    return gray_face
+    """Load and return OpenCV's Haar frontal-face detector."""
+    global _CASCADE
+    if _CASCADE is None:
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        _CASCADE = cv2.CascadeClassifier(cascade_path)
+        if _CASCADE.empty():
+            raise RuntimeError("Could not load OpenCV Haar face detector.")
+    return _CASCADE
 
 
 def detect_faces(image, cascade=None):
-    if image is None or image.size == 0:
+    """Return detected (x, y, w, h) boxes and the grayscale image."""
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
         return [], None
-    if len(image.shape) == 3:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    else:
+    if len(image.shape) == 2:
         gray = image.copy()
+    else:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     gray = cv2.equalizeHist(gray)
     detector = cascade if cascade is not None else face_detector()
     boxes = detector.detectMultiScale(
-        gray, scaleFactor=1.08, minNeighbors=5,
-        minSize=(45, 45), flags=cv2.CASCADE_SCALE_IMAGE
+        gray,
+        scaleFactor=1.08,
+        minNeighbors=5,
+        minSize=(45, 45),
+        flags=cv2.CASCADE_SCALE_IMAGE,
     )
     return list(boxes), gray
 
 
-def train_faces():
-    FACES_DIR.mkdir(parents=True, exist_ok=True)
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+def preprocess_face(face_image):
+    """Normalize a face crop to the fixed grayscale size used by LBPH."""
+    if face_image is None or not isinstance(face_image, np.ndarray) or face_image.size == 0:
+        return None
+    if len(face_image.shape) == 3:
+        face_image = cv2.cvtColor(face_image, cv2.COLOR_BGR2GRAY)
+    face_image = cv2.resize(face_image, (200, 200), interpolation=cv2.INTER_AREA)
+    face_image = cv2.equalizeHist(face_image)
+    return face_image
 
-    if not hasattr(cv2, "face"):
+
+def _require_lbph():
+    if not hasattr(cv2, "face") or not hasattr(cv2.face, "LBPHFaceRecognizer_create"):
         raise RuntimeError(
-            "OpenCV face module is missing. Install opencv-contrib-python "
-            "and remove conflicting opencv-python packages from this environment."
+            "OpenCV face module is unavailable. Install opencv-contrib-python "
+            "in the active virtual environment."
         )
+
+
+def train_faces(faces_dir=None):
+    """Train the shared LBPH model from person subfolders.
+
+    Returns:
+        recognizer, id_to_name, number_of_training_faces, skipped_warnings
+    """
+    _require_lbph()
+    root = Path(faces_dir) if faces_dir else FACES_DIR
+    if not root.exists():
+        raise FileNotFoundError(f"Face training folder does not exist: {root}")
 
     cascade = face_detector()
-    image_extensions = {".jpg", ".jpeg", ".png", ".bmp"}
-    person_dirs = sorted(p for p in FACES_DIR.iterdir() if p.is_dir())
-    if not person_dirs:
-        raise RuntimeError(
-            "No person folders found. Create known_faces/PersonName/photo1.jpg "
-            "for each person. Do not put all photos directly inside known_faces."
-        )
-
-    training_faces, labels = [], []
+    training_faces = []
+    labels = []
     id_to_name = {}
     skipped = []
-    next_id = 0
+    person_dirs = sorted(path for path in root.iterdir() if path.is_dir())
 
-    for person_dir in person_dirs:
-        person_name = person_dir.name.strip()
-        person_images = [
-            p for p in sorted(person_dir.rglob("*"))
-            if p.is_file() and p.suffix.lower() in image_extensions
-        ]
-        if not person_images:
-            continue
+    if not person_dirs:
+        raise ValueError(
+            f"No person folders found in {root}. Create one folder per person, "
+            "for example known_faces/Dattathreya/."
+        )
 
-        person_id = next_id
-        next_id += 1
-        id_to_name[person_id] = person_name
-        accepted_for_person = 0
-
-        for image_path in person_images:
+    for label_id, person_dir in enumerate(person_dirs):
+        id_to_name[label_id] = person_dir.name
+        valid_count = 0
+        for image_path in sorted(person_dir.rglob("*")):
+            if not image_path.is_file() or image_path.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
             image = cv2.imread(str(image_path))
             if image is None:
-                skipped.append(f"{image_path.name}: unreadable")
+                skipped.append(f"Could not read image: {image_path.name}")
                 continue
             boxes, gray = detect_faces(image, cascade)
             if not boxes:
-                skipped.append(f"{image_path.name}: no face found")
+                skipped.append(f"No face detected in: {image_path.name}")
                 continue
+            # Use the largest face in each training image.
+            x, y, w, h = max(boxes, key=lambda box: box[2] * box[3])
+            face = preprocess_face(gray[y:y + h, x:x + w])
+            if face is not None:
+                training_faces.append(face)
+                labels.append(label_id)
+                valid_count += 1
+        if valid_count == 0:
+            skipped.append(f"No usable face images found for {person_dir.name}")
 
-            # Use the largest face in a single-person training photograph.
-            x, y, w, h = max(boxes, key=lambda b: b[2] * b[3])
-            face = preprocess_face(gray[y:y+h, x:x+w])
-            if face is None:
-                continue
-            training_faces.append(face)
-            labels.append(person_id)
-            accepted_for_person += 1
-
-        if accepted_for_person == 0:
-            id_to_name.pop(person_id, None)
-        elif accepted_for_person < 3:
-            skipped.append(
-                f"{person_name}: only {accepted_for_person} usable image(s); "
-                "3 or more clear photos are recommended"
-            )
-
-    if not training_faces or not id_to_name:
-        raise RuntimeError(
-            "No usable training faces were found. Use separate, clear, "
-            "front-facing photos in each person's folder."
+    if not training_faces:
+        raise ValueError(
+            "No usable training faces found. Add clear, individual face photos "
+            "inside each person's folder."
         )
 
-    # Remove gaps in IDs if any person's folder contained no usable image.
-    used_ids = sorted(set(labels))
-    remap = {old: new for new, old in enumerate(used_ids)}
-    labels = [remap[value] for value in labels]
-    id_to_name = {remap[old]: id_to_name[old] for old in used_ids}
-
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     recognizer = cv2.face.LBPHFaceRecognizer_create(
         radius=1, neighbors=8, grid_x=8, grid_y=8
     )
@@ -130,16 +139,60 @@ def train_faces():
     recognizer.write(str(MODEL_PATH))
     MAP_PATH.write_text(
         "\n".join(f"{key}={value}" for key, value in sorted(id_to_name.items())),
-        encoding="utf-8"
+        encoding="utf-8",
     )
+    reset_person_models()
     return recognizer, id_to_name, len(training_faces), skipped
 
 
+def _build_person_models():
+    """Build one LBPH recognizer per identity for candidate comparison."""
+    global _PERSON_MODELS
+    if _PERSON_MODELS is not None:
+        return _PERSON_MODELS
+
+    _PERSON_MODELS = {}
+    if not hasattr(cv2, "face") or not FACES_DIR.exists():
+        return _PERSON_MODELS
+
+    cascade = face_detector()
+    for person_dir in sorted(path for path in FACES_DIR.iterdir() if path.is_dir()):
+        samples = []
+        for image_path in sorted(person_dir.rglob("*")):
+            if not image_path.is_file() or image_path.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            image = cv2.imread(str(image_path))
+            if image is None:
+                continue
+            boxes, gray = detect_faces(image, cascade)
+            if not boxes:
+                continue
+            x, y, w, h = max(boxes, key=lambda box: box[2] * box[3])
+            face = preprocess_face(gray[y:y + h, x:x + w])
+            if face is not None:
+                samples.append(face)
+
+        if samples:
+            model = cv2.face.LBPHFaceRecognizer_create(
+                radius=1, neighbors=8, grid_x=8, grid_y=8
+            )
+            model.train(samples, np.zeros(len(samples), dtype=np.int32))
+            _PERSON_MODELS[person_dir.name] = model
+
+    return _PERSON_MODELS
+
+
+def reset_person_models():
+    """Clear candidate models after new face photos are registered/trained."""
+    global _PERSON_MODELS
+    _PERSON_MODELS = None
+
+
 def load_face_model():
+    """Load the saved shared recognizer and identity map."""
     if not MODEL_PATH.exists() or not MAP_PATH.exists():
         return None, {}
-    if not hasattr(cv2, "face"):
-        raise RuntimeError("OpenCV face module missing. Install opencv-contrib-python.")
+    _require_lbph()
     recognizer = cv2.face.LBPHFaceRecognizer_create()
     recognizer.read(str(MODEL_PATH))
     names = {}
@@ -147,18 +200,81 @@ def load_face_model():
         if "=" in line:
             key, value = line.split("=", 1)
             names[int(key)] = value
+    reset_person_models()
+    _build_person_models()
     return recognizer, names
 
 
 def identify_face(face_image, recognizer, names, threshold=65):
+    """Return (identity, LBPH distance); lower distance means closer match."""
     if recognizer is None or face_image is None or face_image.size == 0:
         return "Unknown", None
     face = preprocess_face(face_image)
     if face is None:
         return "Unknown", None
-    label_id, distance = recognizer.predict(face)
+    try:
+        label_id, distance = recognizer.predict(face)
+    except cv2.error:
+        return "Unknown", None
     distance = float(distance)
-    # LBPH distance is a dissimilarity score: lower is a closer match.
     if label_id in names and distance <= float(threshold):
         return names[label_id], distance
     return "Unknown", distance
+
+
+def identify_face_candidates(
+    face_image, threshold=65, ambiguity_margin=8.0, max_candidates=3
+):
+    """Return a match, unknown result, or verification-required candidates.
+
+    Candidate distances are LBPH dissimilarity scores, not percentages.
+    A close top-two result is deliberately marked ambiguous.
+    """
+    if face_image is None or not isinstance(face_image, np.ndarray) or face_image.size == 0:
+        return {"status": "unknown", "identity": "Unknown", "distance": None, "candidates": []}
+
+    face = preprocess_face(face_image)
+    if face is None:
+        return {"status": "unknown", "identity": "Unknown", "distance": None, "candidates": []}
+
+    models = _build_person_models()
+    if not models:
+        return {"status": "unknown", "identity": "Unknown", "distance": None, "candidates": []}
+
+    ranked = []
+    for person_name, model in models.items():
+        try:
+            _, distance = model.predict(face)
+            ranked.append({"name": person_name, "distance": float(distance)})
+        except cv2.error:
+            continue
+
+    ranked.sort(key=lambda item: item["distance"])
+    ranked = ranked[:max(1, int(max_candidates))]
+
+    if not ranked or ranked[0]["distance"] > float(threshold):
+        return {
+            "status": "unknown",
+            "identity": "Unknown",
+            "distance": ranked[0]["distance"] if ranked else None,
+            "candidates": ranked,
+        }
+
+    ambiguous = (
+        len(ranked) > 1
+        and (ranked[1]["distance"] - ranked[0]["distance"]) <= float(ambiguity_margin)
+    )
+    if ambiguous:
+        return {
+            "status": "ambiguous",
+            "identity": "Verification Required",
+            "distance": ranked[0]["distance"],
+            "candidates": ranked,
+        }
+
+    return {
+        "status": "matched",
+        "identity": ranked[0]["name"],
+        "distance": ranked[0]["distance"],
+        "candidates": ranked,
+    }

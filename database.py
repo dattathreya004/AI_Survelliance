@@ -74,7 +74,10 @@ def init_db():
         required = {
             "detected_at": "TEXT", "detection_type": "TEXT", "identity": "TEXT",
             "confidence": "REAL", "record_exists": "INTEGER DEFAULT 0",
-            "registered": "INTEGER DEFAULT 0", "image_path": "TEXT", "details": "TEXT"
+            "registered": "INTEGER DEFAULT 0", "image_path": "TEXT", "details": "TEXT",
+            "verification_status": "TEXT DEFAULT 'not_required'",
+            "predicted_identity": "TEXT", "confirmed_identity": "TEXT",
+            "candidate_matches": "TEXT", "verified_by": "TEXT", "verified_at": "TEXT"
         }
         for name, sql_type in required.items():
             if name not in detection_columns:
@@ -134,7 +137,8 @@ def get_registered_records():
 
 
 def add_detection(detection_type, identity, confidence=None, image_path=None,
-                  details="", registered=False):
+                  details="", registered=False, verification_status="not_required",
+                  predicted_identity=None, candidate_matches=None):
     identity = (identity or "Unknown").strip()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with db_connection() as conn:
@@ -146,10 +150,12 @@ def add_detection(detection_type, identity, confidence=None, image_path=None,
         conn.execute("""
             INSERT INTO detections(
                 detected_at, detection_type, identity, confidence,
-                record_exists, registered, image_path, details
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                record_exists, registered, image_path, details,
+                verification_status, predicted_identity, candidate_matches
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (now, detection_type, identity, confidence, int(previous_exists),
-              int(bool(registered)), image_path, details))
+              int(bool(registered)), image_path, details, verification_status,
+              predicted_identity, candidate_matches))
 
     CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
     write_header = not CSV_PATH.exists() or CSV_PATH.stat().st_size == 0
@@ -209,7 +215,7 @@ def get_latest_face_detection():
             WHERE detection_type = 'Face'
               AND identity IS NOT NULL
               AND TRIM(identity) <> ''
-              AND LOWER(TRIM(identity)) <> 'unknown'
+              AND LOWER(TRIM(identity)) NOT IN ('unknown', 'verification required')
             ORDER BY id DESC
             LIMIT 1
         """).fetchone()
@@ -230,6 +236,34 @@ def get_person_history(person_name, limit=100):
             LIMIT ?
         """, (person_name, int(limit))).fetchall()
     return [dict(row) for row in rows]
+
+
+# ---------------- SIMILAR FACE VERIFICATION ----------------
+
+def get_pending_face_verifications(limit=100):
+    with db_connection() as conn:
+        rows = conn.execute("""SELECT * FROM detections
+            WHERE detection_type='Face' AND verification_status='pending'
+            ORDER BY id DESC LIMIT ?""", (int(limit),)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def verify_face_detection(detection_id, confirmed_identity, verified_by="admin"):
+    confirmed_identity = (confirmed_identity or "Unknown").strip()
+    if not confirmed_identity:
+        confirmed_identity = "Unknown"
+    registered = int(confirmed_identity != "Unknown" and
+                     is_registered_record("Face", confirmed_identity))
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with db_connection() as conn:
+        cursor = conn.execute("""UPDATE detections
+            SET identity=?, confirmed_identity=?, verification_status='verified',
+                registered=?, verified_by=?, verified_at=?,
+                details=COALESCE(details,'') || ?
+            WHERE id=? AND detection_type='Face' AND verification_status='pending'""",
+            (confirmed_identity, confirmed_identity, registered, verified_by, now,
+             f" | Admin confirmed: {confirmed_identity}", int(detection_id)))
+        return cursor.rowcount > 0
 
 
 # ---------------- USER AUTHENTICATION ----------------
